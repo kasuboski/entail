@@ -67,7 +67,10 @@ fn rule_syntax_diagnostics_preserve_clause_locations_and_rule_ids() -> TestResul
         (
             valid.replace(origin, "origin\n"),
             11,
-            &["invalid origin", "review"],
+            &[
+                "invalid origin",
+                "origin <source|proposal> review <proposed|confirmed> sources [ID, ...]",
+            ],
         ),
         (
             valid.replace(guard, "when true\nwhen false\n"),

@@ -248,7 +248,10 @@ fn text_compile_reports_rule_clause_diagnostics_over_persistent_worker() -> Test
         (
             valid.replace(origin, "  origin invalid\n"),
             9,
-            &["invalid origin", "sources [ID, ...]"],
+            &[
+                "invalid origin",
+                "origin <source|proposal> review <proposed|confirmed> sources [ID, ...]",
+            ],
         ),
         (
             valid.replace(guard, "  when true\n  when false\n"),
@@ -281,6 +284,7 @@ fn text_compile_reports_rule_clause_diagnostics_over_persistent_worker() -> Test
         ),
     ];
     let (mut child, mut input, mut output) = spawn(1)?;
+    let mut origin_repair = None;
     for (index, (text, line, expected)) in cases.into_iter().enumerate() {
         let id = format!("case-{index}");
         write_request(
@@ -323,11 +327,24 @@ fn text_compile_reports_rule_clause_diagnostics_over_persistent_worker() -> Test
                 "{id}: expected {fragment:?} in {message:?}"
             );
         }
+        if expected.contains(&"invalid origin") {
+            origin_repair = message
+                .split_once("expected `")
+                .and_then(|(_, tail)| tail.split_once('`'))
+                .map(|(syntax, _)| {
+                    syntax
+                        .replace("<source|proposal>", "source")
+                        .replace("<proposed|confirmed>", "confirmed")
+                        .replace("ID, ...", "decision_goal")
+                });
+        }
     }
 
+    let origin_repair = origin_repair.ok_or_else(|| io::Error::other("missing origin repair"))?;
     let valid = valid
         .replace(guard, "  when true\n  and not false\n")
-        .replace(conclusion, "  conclude Outcome(true)\n");
+        .replace(conclusion, "  conclude Outcome(true)\n")
+        .replace(origin, &format!("  {origin_repair}\n"));
     write_request(
         &mut input,
         &request("valid", "compile", json!({"text":valid})),

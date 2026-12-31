@@ -990,7 +990,7 @@ fn parse_rule(
                     return Err(duplicate());
                 }
                 origin = Some(parse_origin(line).ok_or_else(|| at(format!(
-                    "invalid origin clause `{line}`; expected `origin <source|proposal|assumption> review <proposed|confirmed> sources [ID, ...]`, optionally followed by `note \"text\"`"
+                    "invalid origin clause `{line}`; expected `origin <source|proposal> review <proposed|confirmed> sources [ID, ...]`, optionally followed by `note \"text\"`"
                 )))?);
             }
             _ => {
