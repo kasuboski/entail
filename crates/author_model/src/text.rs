@@ -316,11 +316,12 @@ impl Parser {
             let line_number = self.line_numbers.get(index).copied().unwrap_or(1);
             for diagnostic in &mut diagnostics {
                 diagnostic.pointer = Some(format!("text:line:{line_number}"));
-                if let Some(line) = self.lines.get(index) {
-                    diagnostic.declaration_id = line
-                        .split_whitespace()
-                        .nth(1)
-                        .map(|name| name.trim_end_matches(':').to_owned());
+                if diagnostic.declaration_id.is_none() {
+                    diagnostic.declaration_id = self.lines.get(index).and_then(|line| {
+                        line.split_whitespace()
+                            .nth(1)
+                            .map(|name| name.trim_end_matches(':').to_owned())
+                    });
                 }
             }
             diagnostics
@@ -410,19 +411,24 @@ impl Parser {
                 );
                 i += 1;
             } else if let Some(value) = line.strip_prefix("rule ") {
-                let end = (i + 1..self.lines.len())
-                    .find(|index| {
-                        self.lines
-                            .get(*index)
-                            .is_some_and(|s| s.starts_with("origin ") || s.starts_with("  origin "))
-                    })
-                    .ok_or_else(|| vec![diagnostic(format!("rule {value} is missing origin"))])?;
-                let block = self
-                    .lines
-                    .get(i + 1..=end)
-                    .ok_or_else(|| vec![diagnostic("invalid rule block range".to_owned())])?;
-                rule_blocks.push((value.to_owned(), block.to_vec(), i));
-                i = end;
+                let start = i + 1;
+                let mut end = start;
+                while let Some(clause) =
+                    self.lines.get(end).filter(|line| !starts_declaration(line))
+                {
+                    end += 1;
+                    if rule_clause(clause).0 == "origin" {
+                        end += self
+                            .lines
+                            .iter()
+                            .skip(end)
+                            .take_while(|line| rule_clause(line).0 == "origin")
+                            .count();
+                        break;
+                    }
+                }
+                rule_blocks.push((value, self.lines.get(start..end).unwrap_or_default(), i));
+                i = end - 1;
             } else if let Some(value) = line.strip_prefix("constraint ") {
                 let end = (i + 1..self.lines.len())
                     .find(|index| {
@@ -451,11 +457,14 @@ impl Parser {
             )]);
         }
         for (id, block, index) in rule_blocks {
-            self.current_line.set(index);
-            model.rules.push(
-                parse_rule(&id, &block, &model.outcomes)
-                    .ok_or_else(|| vec![diagnostic(format!("invalid rule block: {id}"))])?,
-            );
+            let parsed = parse_rule(id, block, &model.outcomes).map_err(|error| {
+                self.current_line
+                    .set(error.line.map_or(index, |line| index + 1 + line));
+                let mut diagnostic = diagnostic(error.message);
+                diagnostic.declaration_id = Some(id.to_owned());
+                vec![diagnostic]
+            })?;
+            model.rules.push(parsed);
         }
         for (id, block, index) in constraint_blocks {
             self.current_line.set(index);
@@ -883,57 +892,168 @@ fn parse_open(input: &str, text_line: &str) -> Option<OpenItem> {
     })
 }
 
-fn parse_rule(id: &str, lines: &[String], outcomes: &[OutcomeDecl]) -> Option<Rule> {
+fn rule_clause(line: &str) -> (&str, &str) {
+    line.split_once(' ').unwrap_or((line, ""))
+}
+
+fn starts_declaration(line: &str) -> bool {
+    let (keyword, value) = rule_clause(line);
+    !value.is_empty()
+        && matches!(
+            keyword,
+            "decision"
+                | "version"
+                | "source"
+                | "type"
+                | "input"
+                | "derived"
+                | "outcome"
+                | "domain"
+                | "assumption"
+                | "unresolved"
+                | "rule"
+                | "constraint"
+        )
+}
+
+struct RuleSyntaxError {
+    line: Option<usize>,
+    message: String,
+}
+
+fn parse_rule(
+    id: &str,
+    lines: &[String],
+    outcomes: &[OutcomeDecl],
+) -> Result<Rule, RuleSyntaxError> {
     let mut conclusion = None;
     let mut origin = None;
     let mut status = None;
-    let mut guard_text = None;
-    for line in lines {
-        let line = line.trim();
-        if let Some(value) = line.strip_prefix("when ") {
-            if guard_text.replace(value.to_owned()).is_some() {
-                return None;
+    let mut guard = None;
+    for (index, line) in lines.iter().enumerate() {
+        let (clause, value) = rule_clause(line);
+        let at = |message| RuleSyntaxError {
+            line: Some(index),
+            message,
+        };
+        let duplicate = || at(format!("duplicate `{clause}` clause in rule {id}"));
+        match clause {
+            "when" => {
+                if guard.is_some() {
+                    return Err(duplicate());
+                }
+                if value.trim().is_empty() {
+                    return Err(at(invalid_guard(line)));
+                }
+                guard = Some(RuleGuard {
+                    text: value.to_owned(),
+                    lines: vec![(0, index)],
+                });
             }
-        } else if let Some(value) = line.strip_prefix("conclude ") {
-            if conclusion.is_some() {
-                return None;
+            "and" | "or" => {
+                let Some(guard) = guard
+                    .as_mut()
+                    .filter(|_| conclusion.is_none() && status.is_none())
+                else {
+                    return Err(at(format!(
+                        "misplaced guard clause `{line}`; put `{clause} expression` after `when expression` and before `conclude` or `status`"
+                    )));
+                };
+                if value.is_empty() {
+                    return Err(at(invalid_guard(line)));
+                }
+                guard.text.push(' ');
+                guard.lines.push((guard.text.len(), index));
+                guard.text.push_str(line);
             }
-            conclusion = Some(parse_conclusion(value, outcomes)?);
-        } else if let Some(value) = line.strip_prefix("status ") {
-            if status.replace(value).is_some() {
-                return None;
+            "conclude" => {
+                if conclusion.is_some() {
+                    return Err(duplicate());
+                }
+                conclusion = Some(parse_conclusion(value, outcomes).ok_or_else(|| at(format!(
+                    "invalid conclusion clause `{line}`; expected `conclude Outcome(field = expression)`"
+                )))?);
             }
-        } else if line.starts_with("origin ") {
-            if origin.is_some() {
-                return None;
+            "status" => {
+                if status.is_some() {
+                    return Err(duplicate());
+                }
+                if !matches!(value, "proposed" | "confirmed") {
+                    return Err(at(format!(
+                        "invalid status clause `{line}`; expected `status proposed` or `status confirmed`"
+                    )));
+                }
+                status = Some((value, index));
             }
-            origin = Some(parse_origin(line)?);
-        } else if line.starts_with("and ") || line.starts_with("or ") {
-            if conclusion.is_some() || status.is_some() {
-                return None;
+            "origin" => {
+                if origin.is_some() {
+                    return Err(duplicate());
+                }
+                origin = Some(parse_origin(line).ok_or_else(|| at(format!(
+                    "invalid origin clause `{line}`; expected `origin <source|proposal> review <proposed|confirmed> sources [ID, ...]`, optionally followed by `note \"text\"`"
+                )))?);
             }
-            let text = guard_text.as_mut()?;
-            text.push(' ');
-            text.push_str(line);
-        } else {
-            return None;
+            _ => {
+                return Err(at(format!(
+                    "unknown rule clause `{clause}`; expected `when`, `conclude`, `status`, or `origin`. To specify an outcome, use `conclude Outcome(field = expression)`"
+                )));
+            }
         }
     }
-    let guard = guard_text.as_deref().and_then(parse_expr);
-    let origin = origin?;
+    let missing = |clause| RuleSyntaxError {
+        line: None,
+        message: format!("rule {id} is missing {clause}"),
+    };
+    let origin = origin.ok_or_else(|| missing("origin"))?;
+    let guard = guard.ok_or_else(|| missing("when clause"))?.parse(lines)?;
+    let conclusion = conclusion.ok_or_else(|| missing("conclude clause"))?;
+    let (status, index) = status.ok_or_else(|| missing("status clause"))?;
     let expected_status = match origin.review {
         Review::Proposed => "proposed",
         Review::Confirmed => "confirmed",
     };
-    if status? != expected_status {
-        return None;
+    if status != expected_status {
+        return Err(RuleSyntaxError {
+            line: Some(index),
+            message: format!(
+                "rule status `{status}` does not match origin review `{expected_status}`"
+            ),
+        });
     }
-    Some(Rule {
+    Ok(Rule {
         id: id.to_owned(),
-        when: guard?,
-        then: conclusion?,
+        when: guard,
+        then: conclusion,
         origin,
     })
+}
+
+fn invalid_guard(clause: &str) -> String {
+    format!(
+        "malformed guard clause `{clause}`; expected `when expression` with optional `and expression` or `or expression` continuations"
+    )
+}
+
+struct RuleGuard {
+    text: String,
+    lines: Vec<(usize, usize)>,
+}
+
+impl RuleGuard {
+    fn parse(&self, block: &[String]) -> Result<Expr, RuleSyntaxError> {
+        parse_expr_with_offset(&self.text).map_err(|offset| {
+            let line = self
+                .lines
+                .iter()
+                .rev()
+                .find(|(start, _)| *start <= offset)
+                .map_or(0, |(_, line)| *line);
+            RuleSyntaxError {
+                line: Some(line),
+                message: invalid_guard(block.get(line).map_or("", String::as_str)),
+            }
+        })
+    }
 }
 
 fn parse_conclusion(input: &str, outcomes: &[OutcomeDecl]) -> Option<RuleConclusion> {
@@ -1117,9 +1237,14 @@ fn split_commas(input: &str) -> Vec<&str> {
 }
 
 fn parse_expr(input: &str) -> Option<Expr> {
-    let tokens = lex_expr(input)?;
+    parse_expr_with_offset(input).ok()
+}
+
+fn parse_expr_with_offset(input: &str) -> Result<Expr, usize> {
+    let mut offsets = Vec::new();
+    let tokens = lex_expr(input, &mut offsets)?;
     if tokens.len() > 500_000 {
-        return None;
+        return Err(input.len());
     }
     let mut parser = ExprParser {
         tokens,
@@ -1127,17 +1252,26 @@ fn parse_expr(input: &str) -> Option<Expr> {
         nesting: 0,
         tree_depth: 0,
     };
-    let expr = parser.expression(0)?;
-    (parser.index == parser.tokens.len()).then_some(expr)
+    let expr = parser.expression(0).ok_or_else(|| {
+        offsets
+            .get(parser.index.saturating_sub(1))
+            .copied()
+            .unwrap_or(0)
+    })?;
+    match offsets.get(parser.index) {
+        Some(&offset) => Err(offset),
+        None => Ok(expr),
+    }
 }
 
-fn lex_expr(input: &str) -> Option<Vec<String>> {
+fn lex_expr(input: &str, offsets: &mut Vec<usize>) -> Result<Vec<String>, usize> {
     let mut tokens = Vec::new();
     let mut chars = input.char_indices().peekable();
     while let Some((start, ch)) = chars.next() {
         if ch.is_whitespace() {
             continue;
         }
+        offsets.push(start);
         if ch == '"' {
             let mut escaped = false;
             let mut end = None;
@@ -1151,8 +1285,8 @@ fn lex_expr(input: &str) -> Option<Vec<String>> {
                     break;
                 }
             }
-            let end = end? + 1;
-            tokens.push(input.get(start..end)?.to_owned());
+            let end = end.ok_or(start)? + 1;
+            tokens.push(input.get(start..end).ok_or(start)?.to_owned());
             continue;
         }
         if ch == '-'
@@ -1188,7 +1322,7 @@ fn lex_expr(input: &str) -> Option<Vec<String>> {
                     break;
                 }
             }
-            tokens.push(input.get(start..end)?.to_owned());
+            tokens.push(input.get(start..end).ok_or(start)?.to_owned());
             continue;
         }
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -1201,10 +1335,10 @@ fn lex_expr(input: &str) -> Option<Vec<String>> {
                     break;
                 }
             }
-            tokens.push(input.get(start..end)?.to_owned());
+            tokens.push(input.get(start..end).ok_or(start)?.to_owned());
             continue;
         }
-        let rest = input.get(start..)?;
+        let rest = input.get(start..).ok_or(start)?;
         let op = ["==", "!=", "<=", ">=", "::"]
             .iter()
             .find(|candidate| rest.starts_with(**candidate));
@@ -1216,10 +1350,10 @@ fn lex_expr(input: &str) -> Option<Vec<String>> {
         } else if "()[],.+-<>/".contains(ch) {
             tokens.push(ch.to_string());
         } else {
-            return None;
+            return Err(start);
         }
     }
-    Some(tokens)
+    Ok(tokens)
 }
 
 struct ExprParser {
