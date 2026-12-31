@@ -14,6 +14,150 @@ use serde_json::Value;
 
 type TestResult<T> = Result<T, Box<dyn Error>>;
 
+#[test]
+#[allow(clippy::too_many_lines)] // The diagnostic matrix keeps each input next to its expectation.
+fn rule_syntax_diagnostics_preserve_clause_locations_and_rule_ids() -> TestResult<()> {
+    let header = "decision EvidenceCheck\nversion \"author-model/0.1\"\nsource decision_goal text \"Compare evidence.\"\n";
+    let repro = format!(
+        "{header}rule PreserveHistoricalExtract\n  when true\n  return unresolved\n  origin source=decision_goal\n"
+    );
+    let prefix = format!(
+        "{header}outcome Outcome(field: Bool) origin source review confirmed sources [decision_goal]\n\n# A comment counts as a source line.\nrule PreserveHistoricalExtract\n"
+    );
+    let guard = "when true\n";
+    let conclusion = "conclude Outcome(true)\n";
+    let status = "status confirmed\n";
+    let origin = "  origin source review confirmed sources [decision_goal]\n";
+    let valid = format!("{prefix}{guard}{conclusion}{status}{origin}");
+    let cases = [
+        (
+            repro,
+            6,
+            &[
+                "unknown rule clause",
+                "return",
+                "conclude Outcome(field = expression)",
+            ][..],
+        ),
+        (
+            valid.replace(guard, "when (\n"),
+            8,
+            &["malformed guard", "when expression"],
+        ),
+        (
+            valid.replace(guard, "when true\n# continuation\nor false )\n"),
+            10,
+            &["malformed guard", "or false )"],
+        ),
+        (
+            valid.replace(guard, "and false\n"),
+            8,
+            &["misplaced guard", "and expression"],
+        ),
+        (
+            valid.replace(conclusion, "conclude Outcome(\n"),
+            9,
+            &["invalid conclusion", "conclude Outcome(field = expression)"],
+        ),
+        (
+            valid.replace(status, "status invalid\n"),
+            10,
+            &["invalid status", "status confirmed"],
+        ),
+        (
+            valid.replace(origin, "origin\n"),
+            11,
+            &["invalid origin", "review"],
+        ),
+        (
+            valid.replace(guard, "when true\nwhen false\n"),
+            9,
+            &["duplicate", "when"],
+        ),
+        (
+            valid.replace(conclusion, &format!("{conclusion}{conclusion}")),
+            10,
+            &["duplicate", "conclude"],
+        ),
+        (
+            valid.replace(status, &format!("{status}{status}")),
+            11,
+            &["duplicate", "status"],
+        ),
+        (format!("{valid}{origin}"), 12, &["duplicate", "origin"]),
+        (valid.replace(guard, ""), 7, &["missing when"]),
+        (valid.replace(conclusion, ""), 7, &["missing conclude"]),
+        (valid.replace(status, ""), 7, &["missing status"]),
+        (
+            format!(
+                "{prefix}{guard}{conclusion}{status}rule Next\n{guard}{conclusion}{status}{origin}"
+            ),
+            7,
+            &["rule PreserveHistoricalExtract is missing origin"],
+        ),
+        (
+            valid.replace(status, "status proposed\n"),
+            10,
+            &["status `proposed`", "origin review `confirmed`"],
+        ),
+    ];
+
+    for (source, line, expected) in cases {
+        let Err(diagnostics) = parse_text(&source) else {
+            return Err(format!("unexpected successful parse: {source}").into());
+        };
+        let diagnostic = diagnostics.first().ok_or("missing diagnostic")?;
+        assert_eq!(diagnostic.code, "syntax_error");
+        assert_eq!(
+            diagnostic.declaration_id.as_deref(),
+            Some("PreserveHistoricalExtract")
+        );
+        assert_eq!(
+            diagnostic.pointer,
+            Some(format!("text:line:{line}")),
+            "{source}"
+        );
+        for fragment in expected {
+            assert!(
+                diagnostic.message.contains(fragment),
+                "expected {fragment:?} in {:?}",
+                diagnostic.message
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn valid_rule_guard_continuations_and_conclusion_forms_keep_their_semantics() -> TestResult<()> {
+    let positional = r#"decision EvidenceCheck
+version "author-model/0.1"
+source decision_goal text "Compare evidence."
+rule PreserveHistoricalExtract
+  when (true
+  and not false)
+  conclude Outcome(true)
+  status confirmed
+origin source review confirmed sources [decision_goal]
+outcome Outcome(field: Bool) origin source review confirmed sources [decision_goal]
+"#;
+    let named = positional
+        .replace("(true\n  and not false)", "(true and not false)")
+        .replace("Outcome(true)", "Outcome(field = true)");
+    let compile = |text| {
+        compile_text(text, &ModelLimits::default())
+            .map_err(|diagnostics| format!("{diagnostics:?}"))
+    };
+    let positional = compile(positional)?;
+    let named = compile(&named)?;
+    assert_eq!(positional.semantic_hash(), named.semantic_hash());
+    assert_eq!(
+        normalized_json(&positional.raw().rules)?,
+        normalized_json(&named.raw().rules)?
+    );
+    Ok(())
+}
+
 fn examples_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/models")
 }
@@ -726,18 +870,18 @@ fn parser_rejects_duplicate_headers_and_malformed_blocks_and_sources() -> TestRe
     let diagnostic = diagnostics
         .first()
         .ok_or_else(|| std::io::Error::other("missing syntax diagnostic"))?;
-    let rule_line = commented_unknown_rule
+    let clause_line = commented_unknown_rule
         .lines()
-        .position(|line| line.starts_with("rule GrantApprovedRequest"))
+        .position(|line| line.trim() == "unsupported clause")
         .map(|index| index + 1)
-        .ok_or_else(|| std::io::Error::other("missing rule line"))?;
+        .ok_or_else(|| std::io::Error::other("missing unsupported clause line"))?;
     assert_eq!(
         diagnostic.declaration_id.as_deref(),
         Some("GrantApprovedRequest")
     );
     assert_eq!(
         diagnostic.pointer.as_deref(),
-        Some(format!("text:line:{rule_line}").as_str())
+        Some(format!("text:line:{clause_line}").as_str())
     );
 
     let duplicate_conclusion = canonical.replace(

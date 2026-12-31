@@ -204,6 +204,161 @@ fn text_compile_supports_analysis_evaluation_and_diagnostics_without_leaking_han
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // The cases share one persistent worker and handle limit.
+fn text_compile_reports_rule_clause_diagnostics_over_persistent_worker() -> TestResult<()> {
+    let header = "decision EvidenceCheck\nversion \"author-model/0.1\"\nsource decision_goal text \"Compare evidence.\"\n";
+    let outcome =
+        "outcome Outcome(field: Bool) origin source review confirmed sources [decision_goal]\n";
+    let rule = "rule PreserveHistoricalExtract\n";
+    let guard = "  when true\n";
+    let conclusion = "  conclude Outcome(field = true)\n";
+    let status = "  status confirmed\n";
+    let origin = "  origin source review confirmed sources [decision_goal]\n";
+    let valid = format!("{header}{outcome}{rule}{guard}{conclusion}{status}{origin}");
+    let cases = [
+        (
+            format!("{header}{rule}{guard}  return unresolved\n  origin source=decision_goal\n"),
+            6,
+            &[
+                "unknown rule clause",
+                "return",
+                "conclude Outcome(field = expression)",
+            ][..],
+        ),
+        (
+            valid.replace(guard, "  when (\n"),
+            6,
+            &["malformed guard", "when expression"],
+        ),
+        (
+            valid.replace(guard, "  when true\n  and )\n"),
+            7,
+            &["malformed guard", "and )"],
+        ),
+        (
+            valid.replace(conclusion, "  conclude Outcome(\n"),
+            7,
+            &["invalid conclusion", "Outcome(field = expression)"],
+        ),
+        (
+            valid.replace(status, "  status pending\n"),
+            8,
+            &["invalid status", "status proposed", "status confirmed"],
+        ),
+        (
+            valid.replace(origin, "  origin invalid\n"),
+            9,
+            &["invalid origin", "sources [ID, ...]"],
+        ),
+        (
+            valid.replace(guard, "  when true\n  when false\n"),
+            7,
+            &["duplicate", "when"],
+        ),
+        (
+            valid.replace(conclusion, &format!("{conclusion}{conclusion}")),
+            8,
+            &["duplicate", "conclude"],
+        ),
+        (
+            valid.replace(status, &format!("{status}{status}")),
+            9,
+            &["duplicate", "status"],
+        ),
+        (format!("{valid}{origin}"), 10, &["duplicate", "origin"]),
+        (valid.replace(guard, ""), 5, &["missing when"]),
+        (valid.replace(conclusion, ""), 5, &["missing conclude"]),
+        (valid.replace(status, ""), 5, &["missing status"]),
+        (
+            valid.replace(origin, ""),
+            5,
+            &["rule PreserveHistoricalExtract is missing origin"],
+        ),
+        (
+            valid.replace(status, "  status proposed\n"),
+            8,
+            &["proposed", "origin review", "confirmed"],
+        ),
+    ];
+    let (mut child, mut input, mut output) = spawn(1)?;
+    for (index, (text, line, expected)) in cases.into_iter().enumerate() {
+        let id = format!("case-{index}");
+        write_request(
+            &mut input,
+            &request(&id, "compile", json!({"text":text})),
+            false,
+        )?;
+        let response = read_response(&mut output)?;
+        assert_eq!(
+            response.get("protocol_version"),
+            Some(&json!("author-worker/0.1"))
+        );
+        assert_eq!(response.get("request_id"), Some(&json!(id)));
+        let result = response_field(&response, "result")?;
+        assert_eq!(result.get("valid"), Some(&json!(false)), "{id}");
+        assert_eq!(result.get("handle"), Some(&Value::Null), "{id}");
+        let diagnostic = result
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .ok_or_else(|| io::Error::other(format!("{id}: missing diagnostic")))?;
+        assert_eq!(diagnostic.get("code"), Some(&json!("syntax_error")), "{id}");
+        assert_eq!(
+            diagnostic.get("declaration_id"),
+            Some(&json!("PreserveHistoricalExtract")),
+            "{id}"
+        );
+        assert_eq!(
+            diagnostic.get("pointer"),
+            Some(&json!(format!("text:line:{line}"))),
+            "{id}"
+        );
+        let message = diagnostic
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        for fragment in expected {
+            assert!(
+                message.contains(fragment),
+                "{id}: expected {fragment:?} in {message:?}"
+            );
+        }
+    }
+
+    let valid = valid
+        .replace(guard, "  when true\n  and not false\n")
+        .replace(conclusion, "  conclude Outcome(true)\n");
+    write_request(
+        &mut input,
+        &request("valid", "compile", json!({"text":valid})),
+        false,
+    )?;
+    let response = read_response(&mut output)?;
+    let result = response_field(&response, "result")?;
+    assert_eq!(result.get("valid"), Some(&json!(true)), "{result}");
+    let handle = response_field(result, "handle")?;
+    write_request(
+        &mut input,
+        &request("evaluate", "evaluate", json!({"handle":handle,"inputs":{}})),
+        false,
+    )?;
+    let response = read_response(&mut output)?;
+    let evaluation = response_field(&response, "result")?;
+    assert_eq!(
+        evaluation.get("matched_rule_ids"),
+        Some(&json!(["PreserveHistoricalExtract"]))
+    );
+    assert_eq!(
+        evaluation.get("outcomes"),
+        Some(&json!([{"outcome":"Outcome","fields":{"field":{"kind":"bool","value":true}}}]))
+    );
+
+    drop(input);
+    assert!(child.wait()?.success());
+    Ok(())
+}
+
+#[test]
 fn text_compile_rejects_invalid_parameter_combinations_without_consuming_capacity() -> TestResult<()>
 {
     let (mut child, mut input, mut output) = spawn(1)?;
